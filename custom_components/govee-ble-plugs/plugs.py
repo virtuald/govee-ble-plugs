@@ -416,8 +416,20 @@ class GoveePlugPairer:
     async def finish(self) -> str | None:
         token = await self._result
         _LOGGER.info(f"%s: finishing pairing", self._device.name)
-        await self._client.stop_notify(self._recv_uuid)
-        await self._client.disconnect()
+        # The plug drops the connection if the user waits before submitting;
+        # the token is already in hand, so cleanup failures must not lose it.
+        try:
+            await self._client.stop_notify(self._recv_uuid)
+        except Exception as e:
+            _LOGGER.debug(
+                "%s: stop_notify during pairing cleanup: %s", self._device.name, e
+            )
+        try:
+            await self._client.disconnect()
+        except Exception as e:
+            _LOGGER.debug(
+                "%s: disconnect during pairing cleanup: %s", self._device.name, e
+            )
         return token
 
     async def _send_get_auth_key(self):
