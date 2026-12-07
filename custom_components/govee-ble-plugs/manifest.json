@@ -14,6 +14,6 @@
     "integration_type": "hub",
     "iot_class": "local_polling",
     "issue_tracker": "https://github.com/virtuald/govee-ble-plugs/issues",
-    "requirements": ["bleak-retry-connector"],
+    "requirements": ["bleak-retry-connector", "cryptography>=41.0"],
     "version": "0.1.0"
 }

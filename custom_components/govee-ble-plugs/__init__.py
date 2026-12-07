@@ -8,10 +8,11 @@ from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import DOMAIN
 from .coordinator import GoveePlugDataUpdateCoordinator
+from .h5086_coordinator import H5086PowerCoordinator
 
-from .plugs import GoveePlugApi, get_api_by_model
+from .plugs import GoveePlugApi, GoveePlugH5086, get_api_by_model
 
-PLATFORMS: list[str] = [Platform.SWITCH]
+PLATFORMS: list[str] = [Platform.SWITCH, Platform.SENSOR]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -26,6 +27,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     api: GoveePlugApi = get_api_by_model(model, ble_device, token)
 
     coordinator = GoveePlugDataUpdateCoordinator(hass, api=api, ble_device=ble_device)
+
+    if model == GoveePlugH5086.MODEL:
+        power = H5086PowerCoordinator(hass, entry, ble_device)
+        await power.async_init()
+        coordinator.power_coordinator = power
+        entry.async_on_unload(power.async_start())
+        entry.async_on_unload(power.async_stop_fallback)
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
