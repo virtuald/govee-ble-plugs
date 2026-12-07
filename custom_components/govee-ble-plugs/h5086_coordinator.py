@@ -71,14 +71,16 @@ class H5086PowerCoordinator(
         hass: HomeAssistant,
         entry: ConfigEntry,
         ble_device: BLEDevice,
+        connection_lock: asyncio.Lock,
     ) -> None:
         self.entry = entry
         self.address: str = ble_device.address
         self._last_reading: H5086PowerReading | None = None
         self._last_successful_poll: float | None = None
-        # Guards against the advertisement-driven path and the fallback timer
-        # path polling at the same time.
-        self._poll_lock = asyncio.Lock()
+        # The plug's shared connection lock (GoveePlugH508x.connection_lock):
+        # serializes the advertisement-driven poll, the fallback timer poll and
+        # on/off writes, so only one of them is ever connected at a time.
+        self._connection_lock = connection_lock
         self._unsub_fallback: Callable[[], None] | None = None
         super().__init__(
             hass=hass,
@@ -155,7 +157,7 @@ class H5086PowerCoordinator(
         ble_device = service_info.device or bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
         )
-        async with self._poll_lock:
+        async with self._connection_lock:
             return await self._poll_once(ble_device, source="adv")
 
     async def _fallback_tick(self, _now) -> None:
@@ -168,7 +170,11 @@ class H5086PowerCoordinator(
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
         )
-        async with self._poll_lock:
+        async with self._connection_lock:
+            # An advertisement-driven poll may have finished while we waited.
+            age = self.seconds_since_last_poll
+            if age is not None and age < self.scan_interval:
+                return
             await self._poll_once(ble_device, source="timer")
         # The parent notifies listeners after its own poll path; the timer path
         # doesn't go through that, so notify explicitly.

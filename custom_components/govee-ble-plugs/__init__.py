@@ -29,7 +29,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = GoveePlugDataUpdateCoordinator(hass, api=api, ble_device=ble_device)
 
     if model == GoveePlugH5086.MODEL:
-        power = H5086PowerCoordinator(hass, entry, ble_device)
+        assert isinstance(api, GoveePlugH5086)
+        power = H5086PowerCoordinator(hass, entry, ble_device, api.connection_lock)
         await power.async_init()
         coordinator.power_coordinator = power
         entry.async_on_unload(power.async_start())

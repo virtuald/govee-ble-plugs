@@ -151,6 +151,11 @@ class GoveePlugH508x:
         self._connection_task: T.Optional[asyncio.Task] = None
         self._msgqueue = asyncio.Queue[T.Tuple[bytes, asyncio.Future[bool]]]()
 
+        # Held for the whole lifetime of any BLE connection to this plug. Other
+        # code that connects to the same plug (the H5086 power poll) takes it
+        # too, since the plug only accepts one connection at a time.
+        self.connection_lock = asyncio.Lock()
+
     async def _send_message(self, msg: bytes) -> bool:
         f = asyncio.Future[bool]()
         self._msgqueue.put_nowait((msg, f))
@@ -176,6 +181,10 @@ class GoveePlugH508x:
             self._ensure_message_task()
 
     async def _message_task_fn(self):
+        async with self.connection_lock:
+            await self._send_queued_messages()
+
+    async def _send_queued_messages(self):
         client = None
         must_process = queue.Queue[T.Tuple[bytes, asyncio.Future]]()
 
