@@ -15,6 +15,10 @@ Decrypted plaintext follows the documented H5080 ``ee19`` format:
 
 The AES key is the fixed pre-shared key shared by every H5086 - there's no
 per-device key derivation (see GOVEE_H5086_PSK in const.py).
+
+Some firmware sends the same ``ee19`` record unencrypted instead, as a normal
+Govee frame whose last byte is the XOR checksum of the first 19. Both forms
+are accepted.
 """
 
 from __future__ import annotations
@@ -51,6 +55,13 @@ class InvalidPowerPacket(ValueError):
     """Raised when a notification can't be decoded as an ee19 power record."""
 
 
+def _xor_checksum(data: bytes) -> int:
+    checksum = 0
+    for b in data:
+        checksum ^= b
+    return checksum
+
+
 def _decrypt_first_block(ciphertext: bytes) -> bytes:
     decryptor = Cipher(algorithms.AES(GOVEE_H5086_PSK), modes.ECB()).decryptor()
     return decryptor.update(ciphertext) + decryptor.finalize()
@@ -68,7 +79,10 @@ def decode_h5086_notification(raw: bytes) -> H5086PowerReading:
     if len(raw) != 20:
         raise InvalidPowerPacket(f"expected 20-byte packet, got {len(raw)}")
 
-    plaintext = _decrypt_first_block(raw[:16])
+    if raw[0] == 0xEE and raw[1] == 0x19 and _xor_checksum(raw[:19]) == raw[19]:
+        plaintext = raw[:16]
+    else:
+        plaintext = _decrypt_first_block(raw[:16])
     if plaintext[0] != 0xEE or plaintext[1] != 0x19:
         raise InvalidPowerPacket(
             f"decrypted header {plaintext[:2].hex()} != ee19; key wrong or packet corrupt"
