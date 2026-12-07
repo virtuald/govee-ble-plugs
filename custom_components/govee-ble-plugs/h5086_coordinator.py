@@ -157,23 +157,39 @@ class H5086PowerCoordinator(
         ble_device = service_info.device or bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
         )
+        self._log_if_lock_busy("adv")
         async with self._connection_lock:
             return await self._poll_once(ble_device, source="adv")
+
+    def _covered_by_recent_poll(self) -> bool:
+        # Age is measured from when a poll *finished*, a few seconds after the
+        # timer tick that started it, so comparing against the full interval
+        # would skip every other tick. Half the interval still dedupes against
+        # a recent advertisement-driven poll.
+        age = self.seconds_since_last_poll
+        return age is not None and age < self.scan_interval / 2
+
+    def _log_if_lock_busy(self, source: str) -> None:
+        if self._connection_lock.locked():
+            _LOGGER.debug(
+                "H5086 poll [%s] (%s): plug connection busy, waiting",
+                self.address,
+                source,
+            )
 
     async def _fallback_tick(self, _now) -> None:
         if self.hass.state != CoreState.running:
             return
-        age = self.seconds_since_last_poll
-        if age is not None and age < self.scan_interval:
+        if self._covered_by_recent_poll():
             return
 
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
         )
+        self._log_if_lock_busy("timer")
         async with self._connection_lock:
             # An advertisement-driven poll may have finished while we waited.
-            age = self.seconds_since_last_poll
-            if age is not None and age < self.scan_interval:
+            if self._covered_by_recent_poll():
                 return
             await self._poll_once(ble_device, source="timer")
         # The parent notifies listeners after its own poll path; the timer path

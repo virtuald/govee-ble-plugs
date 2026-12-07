@@ -181,6 +181,8 @@ class GoveePlugH508x:
             self._ensure_message_task()
 
     async def _message_task_fn(self):
+        if self.connection_lock.locked():
+            _LOGGER.debug("%s: plug connection busy, waiting", self._device.name)
         async with self.connection_lock:
             await self._send_queued_messages()
 
@@ -231,6 +233,7 @@ class GoveePlugH508x:
                     f.set_result(False)
                     raise
                 else:
+                    _LOGGER.debug("%s: sent %s", self._device.name, msg[:3].hex())
                     f.set_result(True)
 
             # Process must process entries first
