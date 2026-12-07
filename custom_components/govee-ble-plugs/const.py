@@ -16,6 +16,9 @@ GOVEE_H5086_PSK = b"MakingLifeSmarte"
 # The plug pushes one roughly every 5s, so 8s buys a full cycle plus margin.
 H5086_NOTIFY_TIMEOUT_S = 8.0
 
+# Upper bound for one whole poll (connect with retries, read, disconnect).
+H5086_POLL_TIMEOUT_S = 90
+
 # Default/min/max power-sensor poll cadence (seconds), configurable via options flow.
 H5086_DEFAULT_SCAN_INTERVAL = 30
 H5086_MIN_SCAN_INTERVAL = 10

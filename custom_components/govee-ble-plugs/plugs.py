@@ -21,6 +21,20 @@ def _b(s: str):
     return bytes(bytearray.fromhex(s))
 
 
+# How long to wait for the plug to acknowledge an auth or command frame. A lost
+# notification would otherwise leave the connection (and the plug) stuck forever.
+ACK_TIMEOUT_S = 10
+
+
+async def _wait_for_ack(event: asyncio.Event, what: str) -> None:
+    try:
+        await asyncio.wait_for(event.wait(), timeout=ACK_TIMEOUT_S)
+    except TimeoutError:
+        raise TimeoutError(
+            f"no {what} acknowledgement from plug within {ACK_TIMEOUT_S}s"
+        ) from None
+
+
 def _sign_payload(data):
     checksum = 0
     for b in data:
@@ -219,7 +233,7 @@ class GoveePlugH508x:
             )
             ba.append(_sign_payload(ba))
             await client.write_gatt_char(self._SEND_CHARACTERISTIC_UUID, ba)
-            await on_auth_ready.wait()
+            await _wait_for_ack(on_auth_ready, "auth")
 
             #
             # Send messages after authentication occurs
@@ -228,7 +242,7 @@ class GoveePlugH508x:
             async def _send_msg(msg: bytes, f: asyncio.Future):
                 try:
                     await client.write_gatt_char(self._SEND_CHARACTERISTIC_UUID, msg)
-                    await on_set_state_ready.wait()
+                    await _wait_for_ack(on_set_state_ready, "set state")
                 except Exception:
                     f.set_result(False)
                     raise

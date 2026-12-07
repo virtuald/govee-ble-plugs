@@ -43,6 +43,7 @@ from .const import (
     CONF_H5086_SCAN_INTERVAL,
     H5086_DEFAULT_SCAN_INTERVAL,
     H5086_NOTIFY_TIMEOUT_S,
+    H5086_POLL_TIMEOUT_S,
 )
 from .h5086_power import (
     H5086PowerReading,
@@ -212,7 +213,19 @@ class H5086PowerCoordinator(
             return self._last_reading
 
         try:
-            reading = await _read_one_notification(ble_device)
+            # Bounded so a hung connect or disconnect can't hold the plug's
+            # connection lock (and block on/off commands) indefinitely.
+            reading = await asyncio.wait_for(
+                _read_one_notification(ble_device), timeout=H5086_POLL_TIMEOUT_S
+            )
+        except TimeoutError:
+            _LOGGER.debug(
+                "H5086 poll [%s] (%s): gave up after %ss",
+                self.address,
+                source,
+                H5086_POLL_TIMEOUT_S,
+            )
+            return self._last_reading
         except Exception as err:  # noqa: BLE001 - any BLE failure just skips this poll
             _LOGGER.debug(
                 "H5086 poll [%s] (%s): failed (%s)", self.address, source, err
