@@ -13,7 +13,7 @@ Supported devices:
 * H5080 Smart Plug
 * H5082 Dual Smart Plug
 * H5083 Smart Plug
-* H5086 Smart Plug with Energy Monitoring (no Energy Monitoring as of 2025/08/23)
+* H5086 Smart Plug with Energy Monitoring (on/off plus voltage, current, power, energy and power factor sensors)
 
 ## Configuration
 
@@ -37,6 +37,16 @@ The H5083 encrypts its Bluetooth traffic. When the pairing screen appears, Home 
 to the plug and its light starts flashing; press the plug's button, then click Submit. Each pairing
 issues a new auth key, so pairing in Home Assistant stops the Govee app from controlling the plug
 over Bluetooth (and re-pairing in the app stops Home Assistant).
+
+### H5086 energy monitoring
+
+H5086 plugs also get five sensors: voltage (V), current (A), power (W), power factor (%) and
+energy (Wh). Energy is a `total_increasing` sensor, so it can be added to the Energy dashboard.
+
+The plug only reports these over a BLE notification, so the integration connects, captures one
+reading and disconnects every 30 seconds. Reading power data doesn't need the pairing key, but
+on/off commands and power polls share the plug's single Bluetooth connection, so a toggle made
+during a poll can take a couple of seconds to apply.
 
 ## Troubleshooting for BLE
 
@@ -77,5 +87,7 @@ Credit
 H5080 and H5086 support would not have been possible without the scripts from https://github.com/egold555/Govee-Reverse-Engineering (and if you want to add support for more devices then this is a good place to start!).
 
 This integration was inspired by https://github.com/Beshelmek/govee_ble_lights/ and I started writing this based on its code, but I eventually just copied a bunch of code from the [keymitt_ble integration](https://github.com/home-assistant/core/tree/dev/homeassistant/components/keymitt_ble) since it was much closer to what actually needed to be accomplished.
+
+H5086 energy monitoring is ported from [govee-h5086-homeassistant](https://github.com/haileyok/govee-h5086-homeassistant) by Hailey Elizabeth (MIT license, see [NOTICE](NOTICE)), which worked out how to decode the plug's power notifications.
 
 This integration is available under the Apache 2.0 license.
