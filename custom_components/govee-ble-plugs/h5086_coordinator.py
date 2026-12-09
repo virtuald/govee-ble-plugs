@@ -52,7 +52,7 @@ from .h5086_power import (
     InvalidPowerPacket,
     decode_h5086_notification,
 )
-from .plugs import GoveePlugH5086, _H5083Session
+from .plugs import GoveePlugH5086, _H5083Session, _h5083_encrypt
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -296,10 +296,15 @@ async def _read_one_notification_encrypted(
     try:
         await session.start()
         await session.auth(token)
-        try:
-            return await asyncio.wait_for(done, timeout=H5086_NOTIFY_TIMEOUT_S)
-        except TimeoutError:
-            return None
+        # Unlike older firmware, the plug only sends power data on request.
+        # Re-ask every couple of seconds in case a request or reply is lost.
+        request = _h5083_encrypt(session.key, GoveePlugH5086.MSG_GET_POWER)
+        deadline = time.monotonic() + H5086_NOTIFY_TIMEOUT_S
+        while not done.done() and time.monotonic() < deadline:
+            await client.write_gatt_char(session.SEND, request, response=False)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(done), timeout=2)
+        return done.result() if done.done() else None
     finally:
         with contextlib.suppress(Exception):
             await client.stop_notify(GoveePlugH5086.RECV_CHARACTERISTIC_UUID)

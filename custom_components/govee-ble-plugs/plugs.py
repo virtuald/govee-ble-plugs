@@ -387,6 +387,10 @@ class GoveePlugH5086(GoveePlugH508x):
     MSG_GET_AUTH_KEY = _b("aab100000000000000000000000000000000001b")
     MSG_TURN_ON = _b("3301010000000000000000000000000000000033")
     MSG_TURN_OFF = _b("3301000000000000000000000000000000000032")
+    # Asks newer (encrypted, seen on 1.00.43) firmware for power data. It replies
+    # aa19 + the same payload as the ee19 frame older firmware pushes unprompted;
+    # the documented aa00 request only gets an empty echo on this firmware.
+    MSG_GET_POWER = _b("aa190000000000000000000000000000000000b3")
 
     SEND_CHARACTERISTIC_UUID = "00010203-0405-0607-0809-0a0b0c0d2b11"
     RECV_CHARACTERISTIC_UUID = "00010203-0405-0607-0809-0a0b0c0d2b10"
