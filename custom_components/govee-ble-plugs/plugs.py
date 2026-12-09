@@ -70,7 +70,9 @@ class GoveePairApi(T.Protocol):
     async def close(self): ...
 
 
-def get_api_by_model(model: str, device: BLEDevice, token: str) -> GoveePlugApi:
+def get_api_by_model(
+    model: str, device: BLEDevice, token: str, encrypted: bool = False
+) -> GoveePlugApi:
     if model == "H5080":
         return GoveePlugH5080(device, token)
 
@@ -78,6 +80,8 @@ def get_api_by_model(model: str, device: BLEDevice, token: str) -> GoveePlugApi:
         return GoveePlugH5082(device, token)
 
     if model == "H5086":
+        if encrypted:
+            return GoveePlugH5086Encrypted(device, token)
         return GoveePlugH5086(device, token)
 
     if model == "H5083":
@@ -789,3 +793,61 @@ class GoveePlugH5083Pairer(GoveePlugPairer):
             _h5083_encrypt(self._session.key, self._auth_msg),
             response=False,
         )
+
+
+class GoveePlugH5086Encrypted(GoveePlugH5086):
+    """H5086 on newer Govee firmware.
+
+    Same commands as the plaintext H5086, but every frame goes through the
+    encrypted e7 session the H5083 uses (see _H5083Session). Selected when the
+    plug answered the e7 key exchange during pairing.
+    """
+
+    async def _send_queued_messages(self):
+        client = None
+        must_process = queue.Queue[T.Tuple[bytes, asyncio.Future]]()
+        try:
+            while not self._msgqueue.empty():
+                must_process.put(self._msgqueue.get_nowait())
+
+            client = await establish_connection(
+                BleakClient,
+                self._device,
+                f"{self._device.name} ({self._device.address})",
+            )
+            session = _H5083Session(client)
+            await session.start()
+            await session.auth(self._token)
+
+            async def _send_msg(msg: bytes, f: asyncio.Future):
+                try:
+                    await session.command(msg)
+                except Exception:
+                    f.set_result(False)
+                    raise
+                else:
+                    _LOGGER.debug("%s: sent %s", self._device.name, msg[:3].hex())
+                    f.set_result(True)
+
+            while not must_process.empty():
+                msg, f = must_process.get_nowait()
+                await _send_msg(msg, f)
+
+            while True:
+                try:
+                    msg, f = await asyncio.wait_for(self._msgqueue.get(), timeout=1)
+                except TimeoutError:
+                    break
+                else:
+                    await _send_msg(msg, f)
+
+            await client.stop_notify(self.RECV_CHARACTERISTIC_UUID)
+
+        except Exception as e:
+            _LOGGER.error("%s: failed to set state: %r", self._device.name, e)
+        finally:
+            while not must_process.empty():
+                _, f = must_process.get_nowait()
+                f.set_result(False)
+            if client is not None:
+                await client.disconnect()

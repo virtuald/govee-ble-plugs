@@ -36,10 +36,12 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import (
+    CONF_ENCRYPTED,
     CONF_H5086_SCAN_INTERVAL,
     H5086_DEFAULT_SCAN_INTERVAL,
     H5086_NOTIFY_TIMEOUT_S,
@@ -50,7 +52,7 @@ from .h5086_power import (
     InvalidPowerPacket,
     decode_h5086_notification,
 )
-from .plugs import GoveePlugH5086
+from .plugs import GoveePlugH5086, _H5083Session
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -215,9 +217,13 @@ class H5086PowerCoordinator(
         try:
             # Bounded so a hung connect or disconnect can't hold the plug's
             # connection lock (and block on/off commands) indefinitely.
-            reading = await asyncio.wait_for(
-                _read_one_notification(ble_device), timeout=H5086_POLL_TIMEOUT_S
-            )
+            if self.entry.data.get(CONF_ENCRYPTED):
+                read = _read_one_notification_encrypted(
+                    ble_device, self.entry.data[CONF_ACCESS_TOKEN]
+                )
+            else:
+                read = _read_one_notification(ble_device)
+            reading = await asyncio.wait_for(read, timeout=H5086_POLL_TIMEOUT_S)
         except TimeoutError:
             _LOGGER.debug(
                 "H5086 poll [%s] (%s): gave up after %ss",
@@ -254,6 +260,51 @@ class H5086PowerCoordinator(
             reading.power_factor_pct,
         )
         return self._last_reading
+
+
+async def _read_one_notification_encrypted(
+    ble_device: BLEDevice, token: str
+) -> H5086PowerReading | None:
+    """Newer firmware: open the encrypted e7 session, authenticate, and capture
+    the next ee19 frame (decrypted by the session)."""
+    client = await establish_connection(
+        BleakClientWithServiceCache,
+        ble_device,
+        ble_device.name or ble_device.address,
+        max_attempts=3,
+        use_services_cache=True,
+    )
+    done: asyncio.Future[H5086PowerReading] = asyncio.get_running_loop().create_future()
+
+    async def on_message(_sender, msg: bytearray) -> None:
+        raw = bytes(msg)
+        if done.done():
+            return
+        try:
+            reading = decode_h5086_notification(raw)
+        except InvalidPowerPacket:
+            _LOGGER.debug(
+                "H5086 %s encrypted session, non-power message: %s",
+                ble_device.address,
+                raw.hex(),
+            )
+            return
+        done.set_result(reading)
+
+    session = _H5083Session(client)
+    session.on_message = on_message
+    try:
+        await session.start()
+        await session.auth(token)
+        try:
+            return await asyncio.wait_for(done, timeout=H5086_NOTIFY_TIMEOUT_S)
+        except TimeoutError:
+            return None
+    finally:
+        with contextlib.suppress(Exception):
+            await client.stop_notify(GoveePlugH5086.RECV_CHARACTERISTIC_UUID)
+        with contextlib.suppress(Exception):
+            await client.disconnect()
 
 
 async def _read_one_notification(ble_device: BLEDevice) -> H5086PowerReading | None:
