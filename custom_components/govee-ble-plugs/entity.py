@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from .const import MANUFACTURER
+from .const import DOMAIN, MANUFACTURER
 from .coordinator import GoveePlugDataUpdateCoordinator
 
 
@@ -40,6 +40,7 @@ class GoveePlugEntity(
         self._attr_name = port_name
         self._attr_device_info = DeviceInfo(
             connections={(dr.CONNECTION_BLUETOOTH, self._address)},
+            identifiers={(DOMAIN, self._address)},
             manufacturer=MANUFACTURER,
             model=self.coordinator.api.MODEL,
             name=config_entry.title,

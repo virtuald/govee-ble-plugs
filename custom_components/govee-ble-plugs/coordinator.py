@@ -16,6 +16,8 @@ from .plugs import GoveePlugApi
 if TYPE_CHECKING:
     from bleak.backends.device import BLEDevice
 
+    from .h5086_coordinator import H5086PowerCoordinator
+
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 PLATFORMS: list[str] = [Platform.SWITCH]
 
@@ -32,6 +34,8 @@ class GoveePlugDataUpdateCoordinator(PassiveBluetoothDataUpdateCoordinator):
         """Initialize."""
         self.api: GoveePlugApi = api
         self.ble_device = ble_device
+        # Only set for models with power metering (H5086)
+        self.power_coordinator: H5086PowerCoordinator | None = None
         super().__init__(
             hass,
             _LOGGER,

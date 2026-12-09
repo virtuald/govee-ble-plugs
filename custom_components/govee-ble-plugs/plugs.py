@@ -21,6 +21,20 @@ def _b(s: str):
     return bytes(bytearray.fromhex(s))
 
 
+# How long to wait for the plug to acknowledge an auth or command frame. A lost
+# notification would otherwise leave the connection (and the plug) stuck forever.
+ACK_TIMEOUT_S = 10
+
+
+async def _wait_for_ack(event: asyncio.Event, what: str) -> None:
+    try:
+        await asyncio.wait_for(event.wait(), timeout=ACK_TIMEOUT_S)
+    except TimeoutError:
+        raise TimeoutError(
+            f"no {what} acknowledgement from plug within {ACK_TIMEOUT_S}s"
+        ) from None
+
+
 def _sign_payload(data):
     checksum = 0
     for b in data:
@@ -151,6 +165,11 @@ class GoveePlugH508x:
         self._connection_task: T.Optional[asyncio.Task] = None
         self._msgqueue = asyncio.Queue[T.Tuple[bytes, asyncio.Future[bool]]]()
 
+        # Held for the whole lifetime of any BLE connection to this plug. Other
+        # code that connects to the same plug (the H5086 power poll) takes it
+        # too, since the plug only accepts one connection at a time.
+        self.connection_lock = asyncio.Lock()
+
     async def _send_message(self, msg: bytes) -> bool:
         f = asyncio.Future[bool]()
         self._msgqueue.put_nowait((msg, f))
@@ -176,6 +195,12 @@ class GoveePlugH508x:
             self._ensure_message_task()
 
     async def _message_task_fn(self):
+        if self.connection_lock.locked():
+            _LOGGER.debug("%s: plug connection busy, waiting", self._device.name)
+        async with self.connection_lock:
+            await self._send_queued_messages()
+
+    async def _send_queued_messages(self):
         client = None
         must_process = queue.Queue[T.Tuple[bytes, asyncio.Future]]()
 
@@ -208,7 +233,7 @@ class GoveePlugH508x:
             )
             ba.append(_sign_payload(ba))
             await client.write_gatt_char(self._SEND_CHARACTERISTIC_UUID, ba)
-            await on_auth_ready.wait()
+            await _wait_for_ack(on_auth_ready, "auth")
 
             #
             # Send messages after authentication occurs
@@ -217,11 +242,12 @@ class GoveePlugH508x:
             async def _send_msg(msg: bytes, f: asyncio.Future):
                 try:
                     await client.write_gatt_char(self._SEND_CHARACTERISTIC_UUID, msg)
-                    await on_set_state_ready.wait()
+                    await _wait_for_ack(on_set_state_ready, "set state")
                 except Exception:
                     f.set_result(False)
                     raise
                 else:
+                    _LOGGER.debug("%s: sent %s", self._device.name, msg[:3].hex())
                     f.set_result(True)
 
             # Process must process entries first
@@ -241,7 +267,7 @@ class GoveePlugH508x:
             await client.stop_notify(self._RECV_CHARACTERISTIC_UUID)
 
         except Exception as e:
-            _LOGGER.error("failed to set state: %s", e)
+            _LOGGER.error("%s: failed to set state: %s", self._device.name, e)
         finally:
             # We only force clearing the must process queue. Anything that
             # was queued while the connection was failing deserves another try
@@ -416,8 +442,20 @@ class GoveePlugPairer:
     async def finish(self) -> str | None:
         token = await self._result
         _LOGGER.info(f"%s: finishing pairing", self._device.name)
-        await self._client.stop_notify(self._recv_uuid)
-        await self._client.disconnect()
+        # The plug drops the connection if the user waits before submitting;
+        # the token is already in hand, so cleanup failures must not lose it.
+        try:
+            await self._client.stop_notify(self._recv_uuid)
+        except Exception as e:
+            _LOGGER.debug(
+                "%s: stop_notify during pairing cleanup: %s", self._device.name, e
+            )
+        try:
+            await self._client.disconnect()
+        except Exception as e:
+            _LOGGER.debug(
+                "%s: disconnect during pairing cleanup: %s", self._device.name, e
+            )
         return token
 
     async def _send_get_auth_key(self):
