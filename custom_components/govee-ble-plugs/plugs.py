@@ -104,7 +104,7 @@ def get_pair_by_model(model: str, device: BLEDevice) -> GoveePairApi:
         )
 
     if model == "H5086":
-        return GoveePlugPairer(
+        return GoveePlugProbingPairer(
             device,
             GoveePlugH5086.RECV_CHARACTERISTIC_UUID,
             GoveePlugH5086.SEND_CHARACTERISTIC_UUID,
@@ -690,6 +690,70 @@ class GoveePlugH5083(GoveePlugH508x):
                 f.set_result(False)
             if client is not None:
                 await client.disconnect()
+
+
+class GoveePlugProbingPairer(GoveePlugPairer):
+    """Pairs a plug that may be on either firmware.
+
+    Newer Govee firmware (H5080 1.00.28+, and at least some H5086 units) wraps
+    everything in the same encrypted e7 session as the H5083; older firmware
+    speaks plaintext. Probe with the e7 key exchange and fall back to plaintext
+    if the plug doesn't answer.
+    """
+
+    def __init__(
+        self, device: BLEDevice, recv_uuid: str, send_uuid: str, auth_msg: bytes
+    ) -> None:
+        super().__init__(device, recv_uuid, send_uuid, auth_msg)
+        self._session: _H5083Session | None = None
+        self.encrypted = False
+
+    async def begin(self):
+        _LOGGER.info("%s: connecting to begin pairing", self._device.name)
+        self._client = await establish_connection(
+            BleakClient,
+            self._device,
+            f"{self._device.name} ({self._device.address})",
+        )
+        session = _H5083Session(self._client)
+        try:
+            await session.start()
+        except TimeoutError:
+            _LOGGER.info(
+                "%s: no reply to e7 key exchange, using plaintext pairing",
+                self._device.name,
+            )
+            try:
+                await self._client.stop_notify(self._recv_uuid)
+            except Exception as e:
+                _LOGGER.debug(
+                    "%s: stop_notify after e7 probe: %s", self._device.name, e
+                )
+            await self._client.start_notify(self._recv_uuid, self._recv_handler)
+        else:
+            _LOGGER.info(
+                "%s: plug answered e7 key exchange, using encrypted pairing",
+                self._device.name,
+            )
+            self._session = session
+            self.encrypted = True
+            session.on_message = self._recv_handler
+        await self._send_get_auth_key()
+
+    async def _send_get_auth_key(self):
+        if self._session is None:
+            await super()._send_get_auth_key()
+            return
+        # the plug answers aa b1 00 until its button is pressed; don't spin
+        await asyncio.sleep(1)
+        if self._client is None or self._result.done():
+            return
+        _LOGGER.info("%s: asking for auth key (encrypted)", self._device.name)
+        await self._client.write_gatt_char(
+            self._send_uuid,
+            _h5083_encrypt(self._session.key, self._auth_msg),
+            response=False,
+        )
 
 
 class GoveePlugH5083Pairer(GoveePlugPairer):
