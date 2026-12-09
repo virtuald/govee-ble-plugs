@@ -32,7 +32,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if model == GoveePlugH5086.MODEL:
         assert isinstance(api, GoveePlugH5086)
-        power = H5086PowerCoordinator(hass, entry, ble_device, api.connection_lock)
+        power = H5086PowerCoordinator(hass, entry, ble_device, api)
+
+        def _protocol_changed(encrypted: bool) -> None:
+            # Persist so the plug keeps using the right protocol after a restart.
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_ENCRYPTED: encrypted}
+            )
+
+        api.on_protocol_change = _protocol_changed
+        api.on_auth_rejected = lambda: entry.async_start_reauth(hass)
         await power.async_init()
         coordinator.power_coordinator = power
         entry.async_on_unload(power.async_start())

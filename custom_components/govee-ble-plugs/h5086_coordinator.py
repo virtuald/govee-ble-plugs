@@ -36,12 +36,10 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import (
-    CONF_ENCRYPTED,
     CONF_H5086_SCAN_INTERVAL,
     H5086_DEFAULT_SCAN_INTERVAL,
     H5086_NOTIFY_TIMEOUT_S,
@@ -52,7 +50,7 @@ from .h5086_power import (
     InvalidPowerPacket,
     decode_h5086_notification,
 )
-from .plugs import GoveePlugH5086, _H5083Session, _h5083_encrypt
+from .plugs import GoveePlugH5086, _H5083Session, _h5083_encrypt, auth_accepted
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -74,16 +72,20 @@ class H5086PowerCoordinator(
         hass: HomeAssistant,
         entry: ConfigEntry,
         ble_device: BLEDevice,
-        connection_lock: asyncio.Lock,
+        api: GoveePlugH5086,
     ) -> None:
         self.entry = entry
         self.address: str = ble_device.address
         self._last_reading: H5086PowerReading | None = None
         self._last_successful_poll: float | None = None
-        # The plug's shared connection lock (GoveePlugH508x.connection_lock):
-        # serializes the advertisement-driven poll, the fallback timer poll and
-        # on/off writes, so only one of them is ever connected at a time.
-        self._connection_lock = connection_lock
+        # The plug object owns the token, the current protocol and the shared
+        # connection lock, which serializes the advertisement-driven poll, the
+        # fallback timer poll and on/off writes.
+        self._api = api
+        self._connection_lock = api.connection_lock
+        # Consecutive plaintext polls that got no power frame; two in a row on a
+        # plug that is advertising suggests it moved to encrypted firmware.
+        self._empty_plaintext_polls = 0
         self._unsub_fallback: Callable[[], None] | None = None
         super().__init__(
             hass=hass,
@@ -217,10 +219,9 @@ class H5086PowerCoordinator(
         try:
             # Bounded so a hung connect or disconnect can't hold the plug's
             # connection lock (and block on/off commands) indefinitely.
-            if self.entry.data.get(CONF_ENCRYPTED):
-                read = _read_one_notification_encrypted(
-                    ble_device, self.entry.data[CONF_ACCESS_TOKEN]
-                )
+            encrypted = self._api.encrypted
+            if encrypted:
+                read = _read_one_notification_encrypted(ble_device, self._api)
             else:
                 read = _read_one_notification(ble_device)
             reading = await asyncio.wait_for(read, timeout=H5086_POLL_TIMEOUT_S)
@@ -245,8 +246,13 @@ class H5086PowerCoordinator(
                 source,
                 H5086_NOTIFY_TIMEOUT_S,
             )
+            if not encrypted:
+                self._empty_plaintext_polls += 1
+                if self._empty_plaintext_polls >= 2:
+                    await self._api.maybe_switch_to_encrypted()
             return self._last_reading
 
+        self._empty_plaintext_polls = 0
         self._last_reading = reading
         self._last_successful_poll = time.monotonic()
         _LOGGER.debug(
@@ -263,7 +269,7 @@ class H5086PowerCoordinator(
 
 
 async def _read_one_notification_encrypted(
-    ble_device: BLEDevice, token: str
+    ble_device: BLEDevice, api: GoveePlugH5086
 ) -> H5086PowerReading | None:
     """Newer firmware: open the encrypted e7 session, authenticate, and capture
     the next ee19 frame (decrypted by the session)."""
@@ -295,7 +301,9 @@ async def _read_one_notification_encrypted(
     session.on_message = on_message
     try:
         await session.start()
-        await session.auth(token)
+        if not auth_accepted(await session.auth(api.token)):
+            api.report_auth_rejected()
+            return None
         # Unlike older firmware, the plug only sends power data on request.
         # Re-ask every couple of seconds in case a request or reply is lost.
         request = _h5083_encrypt(session.key, GoveePlugH5086.MSG_GET_POWER)
