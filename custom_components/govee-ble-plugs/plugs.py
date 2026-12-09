@@ -25,6 +25,9 @@ def _b(s: str):
 # notification would otherwise leave the connection (and the plug) stuck forever.
 ACK_TIMEOUT_S = 10
 
+# How long pairing waits for the auth key after the user clicks Submit.
+PAIRING_TIMEOUT_S = 30
+
 
 async def _wait_for_ack(event: asyncio.Event, what: str) -> None:
     try:
@@ -63,6 +66,8 @@ class GoveePairApi(T.Protocol):
     async def begin(self): ...
 
     async def finish(self) -> str | None: ...
+
+    async def close(self): ...
 
 
 def get_api_by_model(model: str, device: BLEDevice, token: str) -> GoveePlugApi:
@@ -440,30 +445,51 @@ class GoveePlugPairer:
         await self._send_get_auth_key()
 
     async def finish(self) -> str | None:
-        token = await self._result
+        """Wait for the auth key, then disconnect. Returns None on timeout."""
+        try:
+            token = await asyncio.wait_for(
+                asyncio.shield(self._result), timeout=PAIRING_TIMEOUT_S
+            )
+        except TimeoutError:
+            _LOGGER.warning(
+                "%s: no auth key within %ss of submitting, pairing failed",
+                self._device.name,
+                PAIRING_TIMEOUT_S,
+            )
+            token = None
         _LOGGER.info(f"%s: finishing pairing", self._device.name)
+        await self.close()
+        return token
+
+    async def close(self):
+        """Disconnect from the plug, e.g. when the pairing flow is abandoned."""
+        if not self._result.done():
+            self._result.set_result(None)
+        client = getattr(self, "_client", None)
+        if client is None:
+            return
+        self._client = None
         # The plug drops the connection if the user waits before submitting;
         # the token is already in hand, so cleanup failures must not lose it.
         try:
-            await self._client.stop_notify(self._recv_uuid)
+            await client.stop_notify(self._recv_uuid)
         except Exception as e:
             _LOGGER.debug(
                 "%s: stop_notify during pairing cleanup: %s", self._device.name, e
             )
         try:
-            await self._client.disconnect()
+            await client.disconnect()
         except Exception as e:
             _LOGGER.debug(
                 "%s: disconnect during pairing cleanup: %s", self._device.name, e
             )
-        return token
 
     async def _send_get_auth_key(self):
         _LOGGER.info(f"%s: asking for auth key", self._device.name)
         await self._client.write_gatt_char(self._send_uuid, self._auth_msg)
 
     async def _recv_handler(self, _, msg: bytearray):
-        if len(msg) != 20:
+        if len(msg) != 20 or self._result.done():
             return
 
         # Check for the response type and subtype

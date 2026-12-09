@@ -12,6 +12,7 @@ from homeassistant.components.bluetooth import (
 )
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_ADDRESS, CONF_MODEL
+from homeassistant.core import callback
 
 from .const import DOMAIN
 from .plugs import (
@@ -36,6 +37,13 @@ class GoveeBlePlugsConfigFlow(ConfigFlow, domain=DOMAIN):
         self._ble_device: BLEDevice | None = None
         self._name: str | None = None
         self._bdaddr: str | None = None
+
+    @callback
+    def async_remove(self) -> None:
+        """Disconnect from the plug if the flow ends mid-pairing (e.g. dialog closed)."""
+        if self._api is not None:
+            self.hass.async_create_task(self._api.close())
+            self._api = None
 
     async def async_step_bluetooth(
         self, discovery_info: BluetoothServiceInfoBleak
@@ -129,6 +137,10 @@ class GoveeBlePlugsConfigFlow(ConfigFlow, domain=DOMAIN):
         assert self._api is not None
         token = await self._api.finish()
         if token is None:
+            # finish() disconnected; start a fresh pairing session so pressing
+            # the button and submitting again can still succeed.
+            self._api = get_pair_by_model(model, device)
+            await self._api.begin()
             return self.async_show_form(step_id="link", errors={"base": "linking"})
 
         assert self._name is not None
