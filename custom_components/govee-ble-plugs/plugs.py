@@ -412,7 +412,7 @@ class GoveePlugH5086(GoveePlugH508x):
         self.on_protocol_change: T.Optional[T.Callable[[bool], None]] = None
         self.on_auth_rejected: T.Optional[T.Callable[[], None]] = None
         self._last_probe: T.Optional[float] = None
-        self._adv_format: T.Optional[T.Tuple[int, bytes]] = None
+        self._adv_formats_seen: T.Set[T.Tuple[int, bytes]] = set()
 
     @property
     def token(self) -> str:
@@ -430,19 +430,20 @@ class GoveePlugH5086(GoveePlugH508x):
             # The first 4 bytes and the manufacturer id change with the firmware
             # (ec 00 01 01 / 0x8803 before the encrypted update, ec 00 02 01 /
             # 0x8843 after); byte 4 is the on/off flag.
+            # Updated plugs have been seen alternating between both formats
+            # (around on/off changes), so only warn the first time a new
+            # format shows up, not on every switch back and forth.
             fmt = (mfr_id, bytes(mfr_data[:4]))
-            if fmt != self._adv_format:
-                if self._adv_format is not None:
+            if fmt not in self._adv_formats_seen:
+                if self._adv_formats_seen:
                     _LOGGER.warning(
-                        "%s: advertisement changed from %#06x %s to %#06x %s; "
+                        "%s: new advertisement format %#06x %s; "
                         "the plug's firmware may have been updated",
                         device.name,
-                        self._adv_format[0],
-                        self._adv_format[1].hex(),
                         fmt[0],
                         fmt[1].hex(),
                     )
-                self._adv_format = fmt
+                self._adv_formats_seen.add(fmt)
             # The on/off flag is the 5th byte of the manufacturer data. Older
             # firmware sends 5 bytes, so it is also the last byte; current
             # firmware appends a trailing 0x00 (off: ec 00 01 01 00 00,
@@ -452,13 +453,22 @@ class GoveePlugH5086(GoveePlugH508x):
 
     async def async_turn_on(self, port: int):
         assert port == 0
-        if await self._send_message(self.MSG_TURN_ON):
+        if await self._send_message_with_retry(self.MSG_TURN_ON):
             self._is_on = True
 
     async def async_turn_off(self, port: int):
         assert port == 0
-        if await self._send_message(self.MSG_TURN_OFF):
+        if await self._send_message_with_retry(self.MSG_TURN_OFF):
             self._is_on = False
+
+    async def _send_message_with_retry(self, msg: bytes) -> bool:
+        # A BLE link dropping mid-write is the usual cause of a failed command;
+        # one more attempt on a fresh connection almost always gets through.
+        # The retry also picks up a protocol switch made after the failure.
+        if await self._send_message(msg):
+            return True
+        _LOGGER.debug("%s: retrying %s", self._device.name, msg[:3].hex())
+        return await self._send_message(msg)
 
     async def _send_queued_messages(self):
         if self.encrypted:
