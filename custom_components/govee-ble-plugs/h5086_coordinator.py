@@ -152,9 +152,12 @@ class H5086PowerCoordinator(
     ) -> bool:
         if self.hass.state != CoreState.running:
             return False
-        if seconds_since_last_poll is None:
-            return True
-        return seconds_since_last_poll >= self.scan_interval
+        # The parent's seconds_since_last_poll only counts its own
+        # advertisement-driven polls, not the fallback timer's, so a plug that
+        # advertises often got polled by both. Use our own age, which counts
+        # every successful poll.
+        age = self.seconds_since_last_poll
+        return age is None or age >= self.scan_interval
 
     async def _govee_poll(
         self, service_info: BluetoothServiceInfoBleak
@@ -164,6 +167,9 @@ class H5086PowerCoordinator(
         )
         self._log_if_lock_busy("adv")
         async with self._connection_lock:
+            # A timer poll may have finished while we waited for the lock.
+            if self._covered_by_recent_poll():
+                return self._last_reading
             return await self._poll_once(ble_device, source="adv")
 
     def _covered_by_recent_poll(self) -> bool:
