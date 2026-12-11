@@ -50,7 +50,7 @@ from .h5086_power import (
     InvalidPowerPacket,
     decode_h5086_notification,
 )
-from .plugs import GoveePlugH5086
+from .plugs import GoveePlugH5086, _H5083Session, _h5083_encrypt, auth_accepted
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -72,16 +72,20 @@ class H5086PowerCoordinator(
         hass: HomeAssistant,
         entry: ConfigEntry,
         ble_device: BLEDevice,
-        connection_lock: asyncio.Lock,
+        api: GoveePlugH5086,
     ) -> None:
         self.entry = entry
         self.address: str = ble_device.address
         self._last_reading: H5086PowerReading | None = None
         self._last_successful_poll: float | None = None
-        # The plug's shared connection lock (GoveePlugH508x.connection_lock):
-        # serializes the advertisement-driven poll, the fallback timer poll and
-        # on/off writes, so only one of them is ever connected at a time.
-        self._connection_lock = connection_lock
+        # The plug object owns the token, the current protocol and the shared
+        # connection lock, which serializes the advertisement-driven poll, the
+        # fallback timer poll and on/off writes.
+        self._api = api
+        self._connection_lock = api.connection_lock
+        # Consecutive plaintext polls that got no power frame; two in a row on a
+        # plug that is advertising suggests it moved to encrypted firmware.
+        self._empty_plaintext_polls = 0
         self._unsub_fallback: Callable[[], None] | None = None
         super().__init__(
             hass=hass,
@@ -148,9 +152,12 @@ class H5086PowerCoordinator(
     ) -> bool:
         if self.hass.state != CoreState.running:
             return False
-        if seconds_since_last_poll is None:
-            return True
-        return seconds_since_last_poll >= self.scan_interval
+        # The parent's seconds_since_last_poll only counts its own
+        # advertisement-driven polls, not the fallback timer's, so a plug that
+        # advertises often got polled by both. Use our own age, which counts
+        # every successful poll.
+        age = self.seconds_since_last_poll
+        return age is None or age >= self.scan_interval
 
     async def _govee_poll(
         self, service_info: BluetoothServiceInfoBleak
@@ -160,6 +167,9 @@ class H5086PowerCoordinator(
         )
         self._log_if_lock_busy("adv")
         async with self._connection_lock:
+            # A timer poll may have finished while we waited for the lock.
+            if self._covered_by_recent_poll():
+                return self._last_reading
             return await self._poll_once(ble_device, source="adv")
 
     def _covered_by_recent_poll(self) -> bool:
@@ -215,9 +225,12 @@ class H5086PowerCoordinator(
         try:
             # Bounded so a hung connect or disconnect can't hold the plug's
             # connection lock (and block on/off commands) indefinitely.
-            reading = await asyncio.wait_for(
-                _read_one_notification(ble_device), timeout=H5086_POLL_TIMEOUT_S
-            )
+            encrypted = self._api.encrypted
+            if encrypted:
+                read = _read_one_notification_encrypted(ble_device, self._api)
+            else:
+                read = _read_one_notification(ble_device)
+            reading = await asyncio.wait_for(read, timeout=H5086_POLL_TIMEOUT_S)
         except TimeoutError:
             _LOGGER.debug(
                 "H5086 poll [%s] (%s): gave up after %ss",
@@ -239,8 +252,13 @@ class H5086PowerCoordinator(
                 source,
                 H5086_NOTIFY_TIMEOUT_S,
             )
+            if not encrypted:
+                self._empty_plaintext_polls += 1
+                if self._empty_plaintext_polls >= 2:
+                    await self._api.maybe_switch_to_encrypted()
             return self._last_reading
 
+        self._empty_plaintext_polls = 0
         self._last_reading = reading
         self._last_successful_poll = time.monotonic()
         _LOGGER.debug(
@@ -254,6 +272,58 @@ class H5086PowerCoordinator(
             reading.power_factor_pct,
         )
         return self._last_reading
+
+
+async def _read_one_notification_encrypted(
+    ble_device: BLEDevice, api: GoveePlugH5086
+) -> H5086PowerReading | None:
+    """Newer firmware: open the encrypted e7 session, authenticate, and capture
+    the next ee19 frame (decrypted by the session)."""
+    client = await establish_connection(
+        BleakClientWithServiceCache,
+        ble_device,
+        ble_device.name or ble_device.address,
+        max_attempts=3,
+        use_services_cache=True,
+    )
+    done: asyncio.Future[H5086PowerReading] = asyncio.get_running_loop().create_future()
+
+    async def on_message(_sender, msg: bytearray) -> None:
+        raw = bytes(msg)
+        if done.done():
+            return
+        try:
+            reading = decode_h5086_notification(raw)
+        except InvalidPowerPacket:
+            _LOGGER.debug(
+                "H5086 %s encrypted session, non-power message: %s",
+                ble_device.address,
+                raw.hex(),
+            )
+            return
+        done.set_result(reading)
+
+    session = _H5083Session(client)
+    session.on_message = on_message
+    try:
+        await session.start()
+        if not auth_accepted(await session.auth(api.token)):
+            api.report_auth_rejected()
+            return None
+        # Unlike older firmware, the plug only sends power data on request.
+        # Re-ask every couple of seconds in case a request or reply is lost.
+        request = _h5083_encrypt(session.key, GoveePlugH5086.MSG_GET_POWER)
+        deadline = time.monotonic() + H5086_NOTIFY_TIMEOUT_S
+        while not done.done() and time.monotonic() < deadline:
+            await client.write_gatt_char(session.SEND, request, response=False)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(done), timeout=2)
+        return done.result() if done.done() else None
+    finally:
+        with contextlib.suppress(Exception):
+            await client.stop_notify(GoveePlugH5086.RECV_CHARACTERISTIC_UUID)
+        with contextlib.suppress(Exception):
+            await client.disconnect()
 
 
 async def _read_one_notification(ble_device: BLEDevice) -> H5086PowerReading | None:
