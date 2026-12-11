@@ -44,9 +44,16 @@ H5086 plugs also get five sensors: voltage (V), current (A), power (W), power fa
 energy (Wh). Energy is a `total_increasing` sensor, so it can be added to the Energy dashboard.
 
 The plug only reports these over a BLE notification, so the integration connects, captures one
-reading and disconnects every 30 seconds. Reading power data doesn't need the pairing key, but
-on/off commands and power polls share the plug's single Bluetooth connection, so a toggle made
-during a poll can take a couple of seconds to apply.
+reading and disconnects every 30 seconds. On/off commands and power polls share the plug's single
+Bluetooth connection, so a toggle made during a poll can take a couple of seconds to apply.
+
+### H5086 firmware 1.00.43 and later
+
+Govee updates H5086 plugs that are connected to WiFi. From firmware 1.00.43 the plug encrypts its
+Bluetooth traffic like the H5083, and power readings need the pairing key too. Pairing detects
+which protocol the plug speaks, and a plug already paired in Home Assistant is switched over
+automatically when it updates; the update keeps the pairing key, so it does not need to be paired
+again. If the plug ever rejects the key, Home Assistant asks you to pair it again.
 
 ## Troubleshooting for BLE
 
