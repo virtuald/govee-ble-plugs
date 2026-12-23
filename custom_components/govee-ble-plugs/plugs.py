@@ -8,7 +8,7 @@ import typing as T
 from bleak import BleakClient
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
-from bleak_retry_connector import establish_connection
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -33,6 +33,25 @@ async def _wait_for_ack(event: asyncio.Event, what: str) -> None:
         raise TimeoutError(
             f"no {what} acknowledgement from plug within {ACK_TIMEOUT_S}s"
         ) from None
+
+
+async def _connect(device: BLEDevice, send_uuid: str) -> BleakClient:
+    """Connect to a plug, refreshing a stale GATT cache if needed.
+
+    BlueZ caches a device's GATT table. If that cache is missing the command
+    characteristic (seen on an H5086 after a firmware change), every write fails
+    with "Characteristic ... was not found". Clear the cache and connect once more.
+    """
+    name = f"{device.name} ({device.address})"
+    client = await establish_connection(BleakClientWithServiceCache, device, name)
+    if client.services.get_characteristic(send_uuid) is not None:
+        return client
+    _LOGGER.debug("%s: %s missing from cached services, refreshing", name, send_uuid)
+    await client.clear_cache()
+    await client.disconnect()
+    return await establish_connection(
+        BleakClientWithServiceCache, device, name, use_services_cache=False
+    )
 
 
 def _sign_payload(data):
@@ -65,7 +84,9 @@ class GoveePairApi(T.Protocol):
     async def finish(self) -> str | None: ...
 
 
-def get_api_by_model(model: str, device: BLEDevice, token: str) -> GoveePlugApi:
+def get_api_by_model(
+    model: str, device: BLEDevice, token: str, encrypted: bool = False
+) -> GoveePlugApi:
     if model == "H5080":
         return GoveePlugH5080(device, token)
 
@@ -73,7 +94,7 @@ def get_api_by_model(model: str, device: BLEDevice, token: str) -> GoveePlugApi:
         return GoveePlugH5082(device, token)
 
     if model == "H5086":
-        return GoveePlugH5086(device, token)
+        return GoveePlugH5086(device, token, encrypted)
 
     if model == "H5083":
         return GoveePlugH5083(device, token)
@@ -99,12 +120,7 @@ def get_pair_by_model(model: str, device: BLEDevice) -> GoveePairApi:
         )
 
     if model == "H5086":
-        return GoveePlugPairer(
-            device,
-            GoveePlugH5086.RECV_CHARACTERISTIC_UUID,
-            GoveePlugH5086.SEND_CHARACTERISTIC_UUID,
-            GoveePlugH5086.MSG_GET_AUTH_KEY,
-        )
+        return GoveePlugH5086Pairer(device)
 
     if model == "H5083":
         return GoveePlugH5083Pairer(device)
@@ -210,11 +226,7 @@ class GoveePlugH508x:
             while not self._msgqueue.empty():
                 must_process.put(self._msgqueue.get_nowait())
 
-            client = await establish_connection(
-                BleakClient,
-                self._device,
-                f"{self._device.name} ({self._device.address})",
-            )
+            client = await _connect(self._device, self._SEND_CHARACTERISTIC_UUID)
 
             # events to control execution flow
             on_auth_ready = asyncio.Event()
@@ -276,6 +288,51 @@ class GoveePlugH508x:
                 _, f = must_process.get_nowait()
                 f.set_result(False)
 
+            if client is not None:
+                await client.disconnect()
+
+    async def _send_queued_messages_encrypted(self):
+        """Like _send_queued_messages, but over an encrypted H5083-style session."""
+        client = None
+        must_process = queue.Queue[T.Tuple[bytes, asyncio.Future]]()
+        try:
+            while not self._msgqueue.empty():
+                must_process.put(self._msgqueue.get_nowait())
+
+            client = await _connect(self._device, _H5083Session.SEND)
+            session = _H5083Session(client)
+            await session.start()
+            await session.auth(self._token)
+
+            async def _send_msg(msg: bytes, f: asyncio.Future):
+                try:
+                    await session.command(msg)
+                except Exception:
+                    f.set_result(False)
+                    raise
+                else:
+                    f.set_result(True)
+
+            while not must_process.empty():
+                msg, f = must_process.get_nowait()
+                await _send_msg(msg, f)
+
+            while True:
+                try:
+                    msg, f = await asyncio.wait_for(self._msgqueue.get(), timeout=1)
+                except TimeoutError:
+                    break
+                else:
+                    await _send_msg(msg, f)
+
+            await client.stop_notify(_H5083Session.RECV)
+
+        except Exception as e:
+            _LOGGER.error("%s: failed to set state: %r", self._device.name, e)
+        finally:
+            while not must_process.empty():
+                _, f = must_process.get_nowait()
+                f.set_result(False)
             if client is not None:
                 await client.disconnect()
 
@@ -382,11 +439,21 @@ class GoveePlugH5086(GoveePlugH508x):
     SEND_CHARACTERISTIC_UUID = "00010203-0405-0607-0809-0a0b0c0d2b11"
     RECV_CHARACTERISTIC_UUID = "00010203-0405-0607-0809-0a0b0c0d2b10"
 
-    def __init__(self, device: BLEDevice, token: str) -> None:
+    def __init__(self, device: BLEDevice, token: str, encrypted: bool = False) -> None:
         super().__init__(
             device, token, self.RECV_CHARACTERISTIC_UUID, self.SEND_CHARACTERISTIC_UUID
         )
         self._is_on = None
+        # Newer H5086 firmware ignores plaintext frames and speaks the H5083
+        # protocol (e7 handshake, every frame encrypted); the commands are still
+        # the H5086 ones. Detected at pairing time and stored in the entry.
+        self._encrypted = encrypted
+
+    async def _send_queued_messages(self):
+        if self._encrypted:
+            await self._send_queued_messages_encrypted()
+        else:
+            await super()._send_queued_messages()
 
     def port_names(self) -> T.List[T.Tuple[T.Optional[int], T.Optional[str]]]:
         return [(None, None)]
@@ -430,11 +497,7 @@ class GoveePlugPairer:
 
     async def begin(self):
         _LOGGER.info(f"%s: connecting to begin pairing", self._device.name)
-        self._client = await establish_connection(
-            BleakClient,
-            self._device,
-            f"{self._device.name} ({self._device.address})",
-        )
+        self._client = await _connect(self._device, self._send_uuid)
 
         await self._client.start_notify(self._recv_uuid, self._recv_handler)
         await self._send_get_auth_key()
@@ -618,52 +681,7 @@ class GoveePlugH5083(GoveePlugH508x):
             self._is_on = False
 
     async def _message_task_fn(self):
-        client = None
-        must_process = queue.Queue[T.Tuple[bytes, asyncio.Future]]()
-        try:
-            while not self._msgqueue.empty():
-                must_process.put(self._msgqueue.get_nowait())
-
-            client = await establish_connection(
-                BleakClient,
-                self._device,
-                f"{self._device.name} ({self._device.address})",
-            )
-            session = _H5083Session(client)
-            await session.start()
-            await session.auth(self._token)
-
-            async def _send_msg(msg: bytes, f: asyncio.Future):
-                try:
-                    await session.command(msg)
-                except Exception:
-                    f.set_result(False)
-                    raise
-                else:
-                    f.set_result(True)
-
-            while not must_process.empty():
-                msg, f = must_process.get_nowait()
-                await _send_msg(msg, f)
-
-            while True:
-                try:
-                    msg, f = await asyncio.wait_for(self._msgqueue.get(), timeout=1)
-                except TimeoutError:
-                    break
-                else:
-                    await _send_msg(msg, f)
-
-            await client.stop_notify(self.RECV_CHARACTERISTIC_UUID)
-
-        except Exception as e:
-            _LOGGER.error("H5083: failed to set state: %r", e)
-        finally:
-            while not must_process.empty():
-                _, f = must_process.get_nowait()
-                f.set_result(False)
-            if client is not None:
-                await client.disconnect()
+        await self._send_queued_messages_encrypted()
 
 
 class GoveePlugH5083Pairer(GoveePlugPairer):
@@ -681,11 +699,7 @@ class GoveePlugH5083Pairer(GoveePlugPairer):
 
     async def begin(self):
         _LOGGER.info(f"%s: connecting to begin pairing", self._device.name)
-        self._client = await establish_connection(
-            BleakClient,
-            self._device,
-            f"{self._device.name} ({self._device.address})",
-        )
+        self._client = await _connect(self._device, self._send_uuid)
         self._session = _H5083Session(self._client)
         await self._session.start()
         self._session.on_message = self._recv_handler
@@ -699,3 +713,41 @@ class GoveePlugH5083Pairer(GoveePlugPairer):
             _h5083_encrypt(self._session.key, self._auth_msg),
             response=False,
         )
+
+
+class GoveePlugH5086Pairer(GoveePlugH5083Pairer):
+    """H5086 plugs come with two firmware flavours. Older ones take plaintext
+    frames (the GoveePlugPairer procedure). Newer ones silently ignore plaintext
+    and only answer the H5083 encrypted e7 handshake, after which pairing waits
+    for the plug's button like the H5083. Try the handshake first and fall back
+    to plaintext if the plug doesn't answer it. ``encrypted`` records which one
+    worked, so the config entry can store it."""
+
+    def __init__(self, device: BLEDevice) -> None:
+        super().__init__(device)
+        self.encrypted = False
+
+    async def begin(self):
+        _LOGGER.info(f"%s: connecting to begin pairing", self._device.name)
+        self._client = await _connect(self._device, self._send_uuid)
+        self._session = _H5083Session(self._client)
+        try:
+            await self._session.start()
+        except TimeoutError:
+            _LOGGER.info(
+                "%s: no encrypted handshake reply, pairing in plaintext",
+                self._device.name,
+            )
+            await self._client.stop_notify(self._recv_uuid)
+            await self._client.start_notify(self._recv_uuid, self._recv_handler)
+        else:
+            _LOGGER.info("%s: encrypted firmware, press the button", self._device.name)
+            self.encrypted = True
+            self._session.on_message = self._recv_handler
+        await self._send_get_auth_key()
+
+    async def _send_get_auth_key(self):
+        if self.encrypted:
+            await super()._send_get_auth_key()
+        else:
+            await GoveePlugPairer._send_get_auth_key(self)

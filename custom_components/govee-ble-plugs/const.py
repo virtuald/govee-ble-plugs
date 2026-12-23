@@ -1,4 +1,8 @@
 DOMAIN = "govee-ble-plugs"
+
+# Config entry flag: the plug speaks the encrypted (H5083-style) protocol.
+# Set when an H5086 with newer firmware pairs; missing means plaintext.
+CONF_ENCRYPTED = "encrypted"
 MANUFACTURER = "Govee"
 
 # --- H5086 power-monitoring (ported from haileyok/govee-h5086-homeassistant, MIT) ---

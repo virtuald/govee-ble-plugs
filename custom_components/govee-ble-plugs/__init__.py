@@ -6,7 +6,7 @@ from homeassistant.const import CONF_ACCESS_TOKEN, CONF_ADDRESS, CONF_MODEL, Pla
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
-from .const import DOMAIN
+from .const import CONF_ENCRYPTED, DOMAIN
 from .coordinator import GoveePlugDataUpdateCoordinator
 from .h5086_coordinator import H5086PowerCoordinator
 
@@ -24,7 +24,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not ble_device:
         raise ConfigEntryNotReady(f"Could not find Govee {model} with address {bdaddr}")
 
-    api: GoveePlugApi = get_api_by_model(model, ble_device, token)
+    api: GoveePlugApi = get_api_by_model(
+        model, ble_device, token, entry.data.get(CONF_ENCRYPTED, False)
+    )
 
     coordinator = GoveePlugDataUpdateCoordinator(hass, api=api, ble_device=ble_device)
 

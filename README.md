@@ -38,6 +38,23 @@ to the plug and its light starts flashing; press the plug's button, then click S
 issues a new auth key, so pairing in Home Assistant stops the Govee app from controlling the plug
 over Bluetooth (and re-pairing in the app stops Home Assistant).
 
+### H5086 pairing
+
+H5086 plugs ship with two firmware flavours, and pairing detects which one it is talking to:
+
+* **Older firmware** takes plaintext frames. Pairing works like the H5080/H5082.
+* **Newer firmware** ignores plaintext frames and only answers the encrypted H5083-style
+  handshake. After the handshake the plug waits for its button: when the pairing screen appears,
+  press the plug's button, then click Submit. On/off commands use the same encrypted session.
+
+The result is stored in the config entry, so it is only detected once. As with the H5083, pairing in
+Home Assistant issues a new auth key, which stops the Govee app from controlling the plug over
+Bluetooth (Wi-Fi/cloud control is not affected).
+
+If an older version of this integration failed to pair an H5086 with
+`Characteristic 00010203-0405-0607-0809-0a0b0c0d2b11 was not found`, that was this newer firmware.
+Connections now also refresh a stale Bluetooth GATT cache once when that characteristic is missing.
+
 ### H5086 energy monitoring
 
 H5086 plugs also get five sensors: voltage (V), current (A), power (W), power factor (%) and

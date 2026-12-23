@@ -13,7 +13,7 @@ from homeassistant.components.bluetooth import (
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_ADDRESS, CONF_MODEL
 
-from .const import DOMAIN
+from .const import CONF_ENCRYPTED, DOMAIN
 from .plugs import (
     parse_advertisement_data,
     GoveeAdvertisementData,
@@ -139,5 +139,6 @@ class GoveeBlePlugsConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_ADDRESS: self._bdaddr,
                 CONF_ACCESS_TOKEN: token,
                 CONF_MODEL: model,
+                CONF_ENCRYPTED: getattr(self._api, "encrypted", False),
             },
         )

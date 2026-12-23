@@ -11,7 +11,7 @@
             },
             "link": {
                 "title": "Pair Govee Smart Plug",
-                "description": "Press the button on the outlet to register with Home Assistant."
+                "description": "Press the button on the outlet to register with Home Assistant, then click Submit."
             }
         },
         "error": {
