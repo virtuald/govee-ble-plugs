@@ -110,6 +110,11 @@ class GoveeBlePlugsConfigFlow(ConfigFlow, domain=DOMAIN):
             last_step=False,
         )
 
+    def async_remove(self) -> None:
+        """Stop a pairer that is still asking the plug for a key."""
+        if self._api is not None and hasattr(self._api, "cancel"):
+            self._api.cancel()
+
     async def async_step_link(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:

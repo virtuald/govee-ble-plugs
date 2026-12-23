@@ -687,7 +687,16 @@ class GoveePlugH5083(GoveePlugH508x):
 class GoveePlugH5083Pairer(GoveePlugPairer):
     """Same pairing procedure as GoveePlugPairer (send aa b1 until the plug answers
     aa b1 01 <key>), but the H5083 needs the e7 handshake first and every frame is
-    encrypted. The plug's light starts flashing once the handshake completes."""
+    encrypted. The plug's light starts flashing once the handshake completes.
+
+    The user may take minutes to press the button and click Submit, and the plug
+    can drop the connection in the meantime. So the request is re-sent on a timer
+    (not only in reply to the plug), the session is re-opened if the connection
+    drops, and finish() gives up after PAIR_FINISH_TIMEOUT_S so the flow can show
+    an error and be retried instead of hanging."""
+
+    PAIR_POLL_S = 1.0
+    PAIR_FINISH_TIMEOUT_S = 60
 
     def __init__(self, device: BLEDevice) -> None:
         super().__init__(
@@ -696,23 +705,69 @@ class GoveePlugH5083Pairer(GoveePlugPairer):
             _H5083Session.SEND,
             GoveePlugH5080.MSG_GET_AUTH_KEY,
         )
+        self._poller: asyncio.Task | None = None
 
     async def begin(self):
         _LOGGER.info(f"%s: connecting to begin pairing", self._device.name)
         self._client = await _connect(self._device, self._send_uuid)
+        await self._start_session()
+        self._start_polling()
+
+    async def _start_session(self):
         self._session = _H5083Session(self._client)
         await self._session.start()
         self._session.on_message = self._recv_handler
-        await self._send_get_auth_key()
+
+    def _start_polling(self):
+        self._poller = asyncio.create_task(self._poll_for_key())
+
+    async def _poll_for_key(self):
+        while not self._result.done():
+            try:
+                if not self._client.is_connected:
+                    _LOGGER.debug(
+                        "%s: pairing connection dropped, reconnecting",
+                        self._device.name,
+                    )
+                    self._client = await _connect(self._device, self._send_uuid)
+                    await self._start_session()
+                await self._client.write_gatt_char(
+                    self._send_uuid,
+                    _h5083_encrypt(self._session.key, self._auth_msg),
+                    response=False,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _LOGGER.debug("%s: pairing request failed: %s", self._device.name, e)
+                try:
+                    await self._client.disconnect()
+                except Exception:
+                    pass
+            await asyncio.sleep(self.PAIR_POLL_S)
 
     async def _send_get_auth_key(self):
-        # the plug answers aa b1 00 until its button is pressed; don't spin
-        await asyncio.sleep(1)
-        await self._client.write_gatt_char(
-            self._send_uuid,
-            _h5083_encrypt(self._session.key, self._auth_msg),
-            response=False,
-        )
+        # The poller re-sends the request; the plug answers aa b1 00 until its
+        # button is pressed, which needs no reaction here.
+        pass
+
+    async def finish(self) -> str | None:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(self._result), self.PAIR_FINISH_TIMEOUT_S
+            )
+        except TimeoutError:
+            # Keep polling: the user can press the button and submit again.
+            _LOGGER.info("%s: no button press seen yet", self._device.name)
+            return None
+        self.cancel()
+        return await super().finish()
+
+    def cancel(self):
+        """Stop asking the plug for a key (pairing done or flow abandoned)."""
+        if self._poller is not None:
+            self._poller.cancel()
+            self._poller = None
 
 
 class GoveePlugH5086Pairer(GoveePlugH5083Pairer):
@@ -730,9 +785,8 @@ class GoveePlugH5086Pairer(GoveePlugH5083Pairer):
     async def begin(self):
         _LOGGER.info(f"%s: connecting to begin pairing", self._device.name)
         self._client = await _connect(self._device, self._send_uuid)
-        self._session = _H5083Session(self._client)
         try:
-            await self._session.start()
+            await self._start_session()
         except TimeoutError:
             _LOGGER.info(
                 "%s: no encrypted handshake reply, pairing in plaintext",
@@ -740,14 +794,17 @@ class GoveePlugH5086Pairer(GoveePlugH5083Pairer):
             )
             await self._client.stop_notify(self._recv_uuid)
             await self._client.start_notify(self._recv_uuid, self._recv_handler)
+            await GoveePlugPairer._send_get_auth_key(self)
         else:
             _LOGGER.info("%s: encrypted firmware, press the button", self._device.name)
             self.encrypted = True
-            self._session.on_message = self._recv_handler
-        await self._send_get_auth_key()
+            self._start_polling()
 
     async def _send_get_auth_key(self):
-        if self.encrypted:
-            await super()._send_get_auth_key()
-        else:
+        if not self.encrypted:
             await GoveePlugPairer._send_get_auth_key(self)
+
+    async def finish(self) -> str | None:
+        if self.encrypted:
+            return await super().finish()
+        return await GoveePlugPairer.finish(self)
