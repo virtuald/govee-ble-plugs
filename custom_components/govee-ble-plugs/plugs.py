@@ -3,6 +3,7 @@ import dataclasses
 import os
 import logging
 import queue
+import time
 import typing as T
 
 from bleak import BleakClient
@@ -24,6 +25,13 @@ def _b(s: str):
 # How long to wait for the plug to acknowledge an auth or command frame. A lost
 # notification would otherwise leave the connection (and the plug) stuck forever.
 ACK_TIMEOUT_S = 10
+
+# How long pairing waits for the auth key after the user clicks Submit.
+PAIRING_TIMEOUT_S = 30
+
+# Minimum gap between encrypted-protocol probes of a plaintext plug that keeps
+# failing (e.g. while it is out of range).
+PROBE_INTERVAL_S = 600
 
 
 async def _wait_for_ack(event: asyncio.Event, what: str) -> None:
@@ -64,8 +72,12 @@ class GoveePairApi(T.Protocol):
 
     async def finish(self) -> str | None: ...
 
+    async def close(self): ...
 
-def get_api_by_model(model: str, device: BLEDevice, token: str) -> GoveePlugApi:
+
+def get_api_by_model(
+    model: str, device: BLEDevice, token: str, encrypted: bool = False
+) -> GoveePlugApi:
     if model == "H5080":
         return GoveePlugH5080(device, token)
 
@@ -73,7 +85,7 @@ def get_api_by_model(model: str, device: BLEDevice, token: str) -> GoveePlugApi:
         return GoveePlugH5082(device, token)
 
     if model == "H5086":
-        return GoveePlugH5086(device, token)
+        return GoveePlugH5086(device, token, encrypted)
 
     if model == "H5083":
         return GoveePlugH5083(device, token)
@@ -99,7 +111,7 @@ def get_pair_by_model(model: str, device: BLEDevice) -> GoveePairApi:
         )
 
     if model == "H5086":
-        return GoveePlugPairer(
+        return GoveePlugProbingPairer(
             device,
             GoveePlugH5086.RECV_CHARACTERISTIC_UUID,
             GoveePlugH5086.SEND_CHARACTERISTIC_UUID,
@@ -265,9 +277,11 @@ class GoveePlugH508x:
                     await _send_msg(msg, f)
 
             await client.stop_notify(self._RECV_CHARACTERISTIC_UUID)
+            return True
 
         except Exception as e:
             _LOGGER.error("%s: failed to set state: %s", self._device.name, e)
+            return False
         finally:
             # We only force clearing the must process queue. Anything that
             # was queued while the connection was failing deserves another try
@@ -378,15 +392,31 @@ class GoveePlugH5086(GoveePlugH508x):
     MSG_GET_AUTH_KEY = _b("aab100000000000000000000000000000000001b")
     MSG_TURN_ON = _b("3301010000000000000000000000000000000033")
     MSG_TURN_OFF = _b("3301000000000000000000000000000000000032")
+    # Asks newer (encrypted, seen on 1.00.43) firmware for power data. It replies
+    # aa19 + the same payload as the ee19 frame older firmware pushes unprompted;
+    # the documented aa00 request only gets an empty echo on this firmware.
+    MSG_GET_POWER = _b("aa190000000000000000000000000000000000b3")
 
     SEND_CHARACTERISTIC_UUID = "00010203-0405-0607-0809-0a0b0c0d2b11"
     RECV_CHARACTERISTIC_UUID = "00010203-0405-0607-0809-0a0b0c0d2b10"
 
-    def __init__(self, device: BLEDevice, token: str) -> None:
+    def __init__(self, device: BLEDevice, token: str, encrypted: bool = False) -> None:
         super().__init__(
             device, token, self.RECV_CHARACTERISTIC_UUID, self.SEND_CHARACTERISTIC_UUID
         )
         self._is_on = None
+        # Newer firmware wraps everything in the encrypted e7 session (see
+        # _H5083Session). A plug can be updated after pairing, so this can flip
+        # at runtime; on_protocol_change lets the owner persist it.
+        self.encrypted = encrypted
+        self.on_protocol_change: T.Optional[T.Callable[[bool], None]] = None
+        self.on_auth_rejected: T.Optional[T.Callable[[], None]] = None
+        self._last_probe: T.Optional[float] = None
+        self._adv_formats_seen: T.Set[T.Tuple[int, bytes]] = set()
+
+    @property
+    def token(self) -> str:
+        return self._token
 
     def port_names(self) -> T.List[T.Tuple[T.Optional[int], T.Optional[str]]]:
         return [(None, None)]
@@ -395,8 +425,25 @@ class GoveePlugH5086(GoveePlugH508x):
         return self._is_on
 
     def handle_bluetooth_event(self, device: BLEDevice, adv: AdvertisementData):
-        for _, mfr_data in adv.manufacturer_data.items():
+        for mfr_id, mfr_data in adv.manufacturer_data.items():
             self._device = device
+            # The first 4 bytes and the manufacturer id change with the firmware
+            # (ec 00 01 01 / 0x8803 before the encrypted update, ec 00 02 01 /
+            # 0x8843 after); byte 4 is the on/off flag.
+            # Updated plugs have been seen alternating between both formats
+            # (around on/off changes), so only warn the first time a new
+            # format shows up, not on every switch back and forth.
+            fmt = (mfr_id, bytes(mfr_data[:4]))
+            if fmt not in self._adv_formats_seen:
+                if self._adv_formats_seen:
+                    _LOGGER.warning(
+                        "%s: new advertisement format %#06x %s; "
+                        "the plug's firmware may have been updated",
+                        device.name,
+                        fmt[0],
+                        fmt[1].hex(),
+                    )
+                self._adv_formats_seen.add(fmt)
             # The on/off flag is the 5th byte of the manufacturer data. Older
             # firmware sends 5 bytes, so it is also the last byte; current
             # firmware appends a trailing 0x00 (off: ec 00 01 01 00 00,
@@ -406,13 +453,149 @@ class GoveePlugH5086(GoveePlugH508x):
 
     async def async_turn_on(self, port: int):
         assert port == 0
-        if await self._send_message(self.MSG_TURN_ON):
+        if await self._send_message_with_retry(self.MSG_TURN_ON):
             self._is_on = True
 
     async def async_turn_off(self, port: int):
         assert port == 0
-        if await self._send_message(self.MSG_TURN_OFF):
+        if await self._send_message_with_retry(self.MSG_TURN_OFF):
             self._is_on = False
+
+    async def _send_message_with_retry(self, msg: bytes) -> bool:
+        # A BLE link dropping mid-write is the usual cause of a failed command;
+        # one more attempt on a fresh connection almost always gets through.
+        # The retry also picks up a protocol switch made after the failure.
+        if await self._send_message(msg):
+            return True
+        _LOGGER.debug("%s: retrying %s", self._device.name, msg[:3].hex())
+        return await self._send_message(msg)
+
+    async def _send_queued_messages(self):
+        if self.encrypted:
+            return await self._send_queued_messages_encrypted()
+        ok = await super()._send_queued_messages()
+        if not ok:
+            await self.maybe_switch_to_encrypted()
+        return ok
+
+    async def maybe_switch_to_encrypted(self) -> bool:
+        """Check whether a plaintext plug now speaks the encrypted protocol.
+
+        Called after plaintext writes or polls fail, with connection_lock held.
+        Probes at most once per PROBE_INTERVAL_S so a plug that is simply out of
+        range isn't probed on every poll.
+        """
+        now = time.monotonic()
+        if self.encrypted or (
+            self._last_probe is not None and now - self._last_probe < PROBE_INTERVAL_S
+        ):
+            return False
+        self._last_probe = now
+        try:
+            answered = await probe_encrypted(self._device)
+        except Exception as e:
+            _LOGGER.debug(
+                "%s: encrypted-protocol probe failed: %s", self._device.name, e
+            )
+            return False
+        if not answered:
+            return False
+        _LOGGER.warning(
+            "%s: plug now uses the encrypted protocol (firmware update?), switching",
+            self._device.name,
+        )
+        self.encrypted = True
+        if self.on_protocol_change is not None:
+            self.on_protocol_change(True)
+        return True
+
+    def report_auth_rejected(self):
+        _LOGGER.error(
+            "%s: plug rejected the stored key; pair it again from the integration",
+            self._device.name,
+        )
+        if self.on_auth_rejected is not None:
+            self.on_auth_rejected()
+
+    async def _send_queued_messages_encrypted(self):
+        client = None
+        must_process = queue.Queue[T.Tuple[bytes, asyncio.Future]]()
+        try:
+            while not self._msgqueue.empty():
+                must_process.put(self._msgqueue.get_nowait())
+
+            client = await establish_connection(
+                BleakClient,
+                self._device,
+                f"{self._device.name} ({self._device.address})",
+            )
+            session = _H5083Session(client)
+            await session.start()
+            if not auth_accepted(await session.auth(self._token)):
+                self.report_auth_rejected()
+                raise AuthRejected("plug rejected the stored key")
+
+            async def _send_msg(msg: bytes, f: asyncio.Future):
+                try:
+                    await session.command(msg)
+                except Exception:
+                    f.set_result(False)
+                    raise
+                else:
+                    _LOGGER.debug("%s: sent %s", self._device.name, msg[:3].hex())
+                    f.set_result(True)
+
+            while not must_process.empty():
+                msg, f = must_process.get_nowait()
+                await _send_msg(msg, f)
+
+            while True:
+                try:
+                    msg, f = await asyncio.wait_for(self._msgqueue.get(), timeout=1)
+                except TimeoutError:
+                    break
+                else:
+                    await _send_msg(msg, f)
+
+            await client.stop_notify(self.RECV_CHARACTERISTIC_UUID)
+            return True
+
+        except Exception as e:
+            _LOGGER.error("%s: failed to set state: %r", self._device.name, e)
+            return False
+        finally:
+            while not must_process.empty():
+                _, f = must_process.get_nowait()
+                f.set_result(False)
+            if client is not None:
+                await client.disconnect()
+
+
+class AuthRejected(Exception):
+    """The plug answered the auth frame but did not accept the key."""
+
+
+def auth_accepted(reply: bytes) -> bool:
+    # 33 b2 00 ... means the key was accepted.
+    return len(reply) >= 3 and reply[2] == 0x00
+
+
+async def probe_encrypted(device: BLEDevice) -> bool:
+    """Connect and try the e7 key exchange; True if the plug answers."""
+    client = await establish_connection(
+        BleakClient, device, f"{device.name} ({device.address})"
+    )
+    try:
+        try:
+            await _H5083Session(client).start()
+        except TimeoutError:
+            return False
+        return True
+    finally:
+        try:
+            await client.disconnect()
+        except Exception as e:
+            _LOGGER.debug("%s: disconnect after probe: %s", device.name, e)
 
 
 class GoveePlugPairer:
@@ -440,30 +623,51 @@ class GoveePlugPairer:
         await self._send_get_auth_key()
 
     async def finish(self) -> str | None:
-        token = await self._result
+        """Wait for the auth key, then disconnect. Returns None on timeout."""
+        try:
+            token = await asyncio.wait_for(
+                asyncio.shield(self._result), timeout=PAIRING_TIMEOUT_S
+            )
+        except TimeoutError:
+            _LOGGER.warning(
+                "%s: no auth key within %ss of submitting, pairing failed",
+                self._device.name,
+                PAIRING_TIMEOUT_S,
+            )
+            token = None
         _LOGGER.info(f"%s: finishing pairing", self._device.name)
+        await self.close()
+        return token
+
+    async def close(self):
+        """Disconnect from the plug, e.g. when the pairing flow is abandoned."""
+        if not self._result.done():
+            self._result.set_result(None)
+        client = getattr(self, "_client", None)
+        if client is None:
+            return
+        self._client = None
         # The plug drops the connection if the user waits before submitting;
         # the token is already in hand, so cleanup failures must not lose it.
         try:
-            await self._client.stop_notify(self._recv_uuid)
+            await client.stop_notify(self._recv_uuid)
         except Exception as e:
             _LOGGER.debug(
                 "%s: stop_notify during pairing cleanup: %s", self._device.name, e
             )
         try:
-            await self._client.disconnect()
+            await client.disconnect()
         except Exception as e:
             _LOGGER.debug(
                 "%s: disconnect during pairing cleanup: %s", self._device.name, e
             )
-        return token
 
     async def _send_get_auth_key(self):
         _LOGGER.info(f"%s: asking for auth key", self._device.name)
         await self._client.write_gatt_char(self._send_uuid, self._auth_msg)
 
     async def _recv_handler(self, _, msg: bytearray):
-        if len(msg) != 20:
+        if len(msg) != 20 or self._result.done():
             return
 
         # Check for the response type and subtype
@@ -577,7 +781,7 @@ class _H5083Session:
     async def auth(self, token: str):
         ba = bytearray([0x33, 0xB2]) + bytearray.fromhex(token).ljust(17, b"\0")
         ba.append(_sign_payload(ba))
-        await self._request(bytes(ba), self.key)
+        return await self._request(bytes(ba), self.key)
 
     async def command(self, p: bytes):
         await self._request(p, self.key)
@@ -664,6 +868,70 @@ class GoveePlugH5083(GoveePlugH508x):
                 f.set_result(False)
             if client is not None:
                 await client.disconnect()
+
+
+class GoveePlugProbingPairer(GoveePlugPairer):
+    """Pairs a plug that may be on either firmware.
+
+    Newer Govee firmware (H5080 1.00.28+, and at least some H5086 units) wraps
+    everything in the same encrypted e7 session as the H5083; older firmware
+    speaks plaintext. Probe with the e7 key exchange and fall back to plaintext
+    if the plug doesn't answer.
+    """
+
+    def __init__(
+        self, device: BLEDevice, recv_uuid: str, send_uuid: str, auth_msg: bytes
+    ) -> None:
+        super().__init__(device, recv_uuid, send_uuid, auth_msg)
+        self._session: _H5083Session | None = None
+        self.encrypted = False
+
+    async def begin(self):
+        _LOGGER.info("%s: connecting to begin pairing", self._device.name)
+        self._client = await establish_connection(
+            BleakClient,
+            self._device,
+            f"{self._device.name} ({self._device.address})",
+        )
+        session = _H5083Session(self._client)
+        try:
+            await session.start()
+        except TimeoutError:
+            _LOGGER.info(
+                "%s: no reply to e7 key exchange, using plaintext pairing",
+                self._device.name,
+            )
+            try:
+                await self._client.stop_notify(self._recv_uuid)
+            except Exception as e:
+                _LOGGER.debug(
+                    "%s: stop_notify after e7 probe: %s", self._device.name, e
+                )
+            await self._client.start_notify(self._recv_uuid, self._recv_handler)
+        else:
+            _LOGGER.info(
+                "%s: plug answered e7 key exchange, using encrypted pairing",
+                self._device.name,
+            )
+            self._session = session
+            self.encrypted = True
+            session.on_message = self._recv_handler
+        await self._send_get_auth_key()
+
+    async def _send_get_auth_key(self):
+        if self._session is None:
+            await super()._send_get_auth_key()
+            return
+        # the plug answers aa b1 00 until its button is pressed; don't spin
+        await asyncio.sleep(1)
+        if self._client is None or self._result.done():
+            return
+        _LOGGER.info("%s: asking for auth key (encrypted)", self._device.name)
+        await self._client.write_gatt_char(
+            self._send_uuid,
+            _h5083_encrypt(self._session.key, self._auth_msg),
+            response=False,
+        )
 
 
 class GoveePlugH5083Pairer(GoveePlugPairer):

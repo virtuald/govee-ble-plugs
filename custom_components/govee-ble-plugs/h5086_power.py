@@ -19,6 +19,10 @@ per-device key derivation (see GOVEE_H5086_PSK in const.py).
 Some firmware sends the same ``ee19`` record unencrypted instead, as a normal
 Govee frame whose last byte is the XOR checksum of the first 19. Both forms
 are accepted.
+
+Newer firmware (seen on 1.00.43) only reports power when asked: it answers an
+``aa19`` request, sent through the encrypted session, with ``aa19`` plus the
+same payload. Decrypted by the session, that is a plaintext frame too.
 """
 
 from __future__ import annotations
@@ -55,6 +59,12 @@ class InvalidPowerPacket(ValueError):
     """Raised when a notification can't be decoded as an ee19 power record."""
 
 
+# ee19: power record pushed by older firmware (plaintext or AES under the PSK).
+# aa19: reply to the aa19 power request on newer firmware (seen on 1.00.43),
+# delivered through the encrypted session; same payload layout.
+_PLAINTEXT_HEADERS = (b"\xee\x19", b"\xaa\x19")
+
+
 def _xor_checksum(data: bytes) -> int:
     checksum = 0
     for b in data:
@@ -79,11 +89,11 @@ def decode_h5086_notification(raw: bytes) -> H5086PowerReading:
     if len(raw) != 20:
         raise InvalidPowerPacket(f"expected 20-byte packet, got {len(raw)}")
 
-    if raw[0] == 0xEE and raw[1] == 0x19 and _xor_checksum(raw[:19]) == raw[19]:
+    if raw[:2] in _PLAINTEXT_HEADERS and _xor_checksum(raw[:19]) == raw[19]:
         plaintext = raw[:16]
     else:
         plaintext = _decrypt_first_block(raw[:16])
-    if plaintext[0] != 0xEE or plaintext[1] != 0x19:
+    if plaintext[:2] not in _PLAINTEXT_HEADERS:
         raise InvalidPowerPacket(
             f"decrypted header {plaintext[:2].hex()} != ee19; key wrong or packet corrupt"
         )

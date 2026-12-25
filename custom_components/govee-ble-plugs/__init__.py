@@ -6,7 +6,7 @@ from homeassistant.const import CONF_ACCESS_TOKEN, CONF_ADDRESS, CONF_MODEL, Pla
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
-from .const import DOMAIN
+from .const import CONF_ENCRYPTED, DOMAIN
 from .coordinator import GoveePlugDataUpdateCoordinator
 from .h5086_coordinator import H5086PowerCoordinator
 
@@ -24,13 +24,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not ble_device:
         raise ConfigEntryNotReady(f"Could not find Govee {model} with address {bdaddr}")
 
-    api: GoveePlugApi = get_api_by_model(model, ble_device, token)
+    api: GoveePlugApi = get_api_by_model(
+        model, ble_device, token, entry.data.get(CONF_ENCRYPTED, False)
+    )
 
     coordinator = GoveePlugDataUpdateCoordinator(hass, api=api, ble_device=ble_device)
 
     if model == GoveePlugH5086.MODEL:
         assert isinstance(api, GoveePlugH5086)
-        power = H5086PowerCoordinator(hass, entry, ble_device, api.connection_lock)
+        power = H5086PowerCoordinator(hass, entry, ble_device, api)
+
+        def _protocol_changed(encrypted: bool) -> None:
+            # Persist so the plug keeps using the right protocol after a restart.
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_ENCRYPTED: encrypted}
+            )
+
+        api.on_protocol_change = _protocol_changed
+        api.on_auth_rejected = lambda: entry.async_start_reauth(hass)
         await power.async_init()
         coordinator.power_coordinator = power
         entry.async_on_unload(power.async_start())

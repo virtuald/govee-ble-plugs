@@ -1,6 +1,10 @@
 DOMAIN = "govee-ble-plugs"
 MANUFACTURER = "Govee"
 
+# Config entry flag: the plug answered the encrypted e7 key exchange when it was
+# paired (newer Govee firmware), so control must go through an encrypted session.
+CONF_ENCRYPTED = "encrypted"
+
 # --- H5086 power-monitoring (ported from haileyok/govee-h5086-homeassistant, MIT) ---
 #
 # AES-128-ECB pre-shared key used by every H5086 to encrypt its periodic power
