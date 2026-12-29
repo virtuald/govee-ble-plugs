@@ -79,6 +79,8 @@ def get_api_by_model(
     model: str, device: BLEDevice, token: str, encrypted: bool = False
 ) -> GoveePlugApi:
     if model == "H5080":
+        if encrypted:
+            return GoveePlugH5080Encrypted(device, token, True)
         return GoveePlugH5080(device, token)
 
     if model == "H5082":
@@ -95,7 +97,7 @@ def get_api_by_model(
 
 def get_pair_by_model(model: str, device: BLEDevice) -> GoveePairApi:
     if model == "H5080":
-        return GoveePlugPairer(
+        return GoveePlugProbingPairer(
             device,
             GoveePlugH5080.RECV_CHARACTERISTIC_UUID,
             GoveePlugH5080.SEND_CHARACTERISTIC_UUID,
@@ -570,6 +572,11 @@ class GoveePlugH5086(GoveePlugH508x):
             if client is not None:
                 await client.disconnect()
 
+class GoveePlugH5080Encrypted(GoveePlugH5086):
+    MODEL = "H5080"
+    MSG_TURN_ON = GoveePlugH5080.MSG_TURN_ON
+    MSG_TURN_OFF = GoveePlugH5080.MSG_TURN_OFF
+    handle_bluetooth_event = GoveePlugH5080.handle_bluetooth_event
 
 class AuthRejected(Exception):
     """The plug answered the auth frame but did not accept the key."""
