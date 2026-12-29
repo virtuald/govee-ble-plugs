@@ -149,7 +149,7 @@ def parse_advertisement_data(
             local_name, device.address, device, GoveePlugH5082.MODEL
         )
 
-    if local_name.startswith("ihoment_H5083_"):
+    if local_name.startswith(("ihoment_H5083_", "GVH5083")):
         return GoveeAdvertisementData(
             local_name, device.address, device, GoveePlugH5083.MODEL
         )
