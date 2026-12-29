@@ -1,16 +1,16 @@
 from __future__ import annotations
-
+from datetime import timedelta
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_ADDRESS, CONF_MODEL, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
-
+from homeassistant.helpers.event import async_track_time_interval
 from .const import CONF_ENCRYPTED, DOMAIN
 from .coordinator import GoveePlugDataUpdateCoordinator
 from .h5086_coordinator import H5086PowerCoordinator
 
-from .plugs import GoveePlugApi, GoveePlugH5086, get_api_by_model
+from .plugs import GoveePlugApi, GoveePlugH5086, GoveePlugH5080Encrypted, get_api_by_model
 
 PLATFORMS: list[str] = [Platform.SWITCH, Platform.SENSOR]
 
@@ -51,6 +51,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(coordinator.async_start())
+
+    if isinstance(api, GoveePlugH5080Encrypted):
+        async def _poll_h5080(_now):
+            if await api.async_query_status():
+                coordinator.async_update_listeners()
+
+        entry.async_on_unload(
+            async_track_time_interval(
+                hass, _poll_h5080, timedelta(seconds=15)
+            )
+        )
 
     return True
 
