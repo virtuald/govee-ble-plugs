@@ -79,6 +79,8 @@ def get_api_by_model(
     model: str, device: BLEDevice, token: str, encrypted: bool = False
 ) -> GoveePlugApi:
     if model == "H5080":
+        if encrypted:
+            return GoveePlugH5080Encrypted(device, token, True)
         return GoveePlugH5080(device, token)
 
     if model == "H5082":
@@ -95,7 +97,7 @@ def get_api_by_model(
 
 def get_pair_by_model(model: str, device: BLEDevice) -> GoveePairApi:
     if model == "H5080":
-        return GoveePlugPairer(
+        return GoveePlugProbingPairer(
             device,
             GoveePlugH5080.RECV_CHARACTERISTIC_UUID,
             GoveePlugH5080.SEND_CHARACTERISTIC_UUID,
@@ -570,6 +572,54 @@ class GoveePlugH5086(GoveePlugH508x):
             if client is not None:
                 await client.disconnect()
 
+class GoveePlugH5080Encrypted(GoveePlugH5086):
+    MODEL = "H5080"
+    MSG_TURN_ON = GoveePlugH5080.MSG_TURN_ON
+    MSG_TURN_OFF = GoveePlugH5080.MSG_TURN_OFF
+
+    def handle_bluetooth_event(self, device, adv):
+        self._device = device
+
+    async def async_query_status(self):
+        if self.connection_lock.locked():
+            return False
+
+        async with self.connection_lock:
+            client = None
+            try:
+                client = await establish_connection(
+                    BleakClient,
+                    self._device,
+                    self._device.name,
+                )
+                session = _H5083Session(client)
+                await session.start()
+
+                if not auth_accepted(await session.auth(self._token)):
+                    return False
+
+                reply = await session._request(
+                    _frame(0xAA, 0x01),
+                    session.key,
+                    timeout=3.0,
+                )
+
+                if len(reply) >= 3 and reply[2] in (0, 1):
+                    self._is_on = reply[2] == 1
+                    return True
+
+                return False
+
+            except Exception as e:
+                _LOGGER.debug("H5080 status poll failed: %s", e)
+                return False
+
+            finally:
+                if client is not None:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
 
 class AuthRejected(Exception):
     """The plug answered the auth frame but did not accept the key."""
