@@ -809,9 +809,10 @@ class GoveePlugH5083(GoveePlugH508x):
         return self._is_on
 
     def handle_bluetooth_event(self, device: BLEDevice, adv: AdvertisementData):
+        self._device = device
         for _, mfr_data in adv.manufacturer_data.items():
-            self._device = device
-            self._is_on = mfr_data[-1] == 0x01
+            if len(mfr_data) >= 5:
+                self._is_on = mfr_data[4] == 0x01
 
     async def async_turn_on(self, port: int):
         if await self._send_message(self.MSG_TURN_ON):
